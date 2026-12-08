@@ -1,8 +1,9 @@
 import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { router } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSoundEffects } from "@/components/shared/SoundEffectsProvider";
+import { unlockDoorLocally } from "@/lib/local-door";
 import {
   ActivityIndicator,
   Alert,
@@ -41,6 +42,56 @@ interface ScannedMember {
   checkedOutAt: string | null;
 }
 
+interface CachedActiveMember extends ScannedMember {
+  qrToken: string;
+}
+
+interface MembershipRow {
+  member_id: string;
+  status: string;
+  start_date: string | null;
+  end_date: string | null;
+  created_at: string | null;
+  membership_plans: { name: string } | { name: string }[] | null;
+}
+
+const CACHE_REFRESH_MS = 60_000;
+
+const parseDateBoundary = (value: string, endOfDay = false): Date => {
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]) - 1;
+    const day = Number(dateOnlyMatch[3]);
+    return endOfDay
+      ? new Date(year, month, day, 23, 59, 59, 999)
+      : new Date(year, month, day, 0, 0, 0, 0);
+  }
+  return new Date(value);
+};
+
+const isMembershipActive = (membership: {
+  status?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+}): boolean => {
+  if (membership.status !== "active") return false;
+  const now = new Date();
+  if (
+    membership.start_date &&
+    parseDateBoundary(membership.start_date, false) > now
+  ) {
+    return false;
+  }
+  if (
+    membership.end_date &&
+    parseDateBoundary(membership.end_date, true) < now
+  ) {
+    return false;
+  }
+  return true;
+};
+
 type ActionFeedback = {
   type: "success" | "error";
   message: string;
@@ -73,7 +124,107 @@ export default function AdminScanQRScreen() {
   const lastScannedRef = useRef<string | null>(null);
   const loadedTokenRef = useRef<string | null>(null);
   const ignoreRef = useRef<{ token: string; until: number } | null>(null);
+  const activeMembersRef = useRef<Map<string, CachedActiveMember>>(new Map());
+  const isMountedRef = useRef(true);
   const [scanLineAnim] = useState(() => new Animated.Value(0));
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const loadActiveMemberCache = useCallback(async () => {
+    try {
+      const { getSupabaseClient } = await import("@/lib/supabase");
+      const supabase = getSupabaseClient();
+
+      const [membershipsRes, membersRes, usersRes] = await Promise.all([
+        supabase
+          .from("memberships")
+          .select(
+            "member_id, status, start_date, end_date, created_at, membership_plans(name)",
+          )
+          .eq("status", "active"),
+        supabase
+          .from("members")
+          .select("id, qr_token")
+          .not("qr_token", "is", null),
+        supabase
+          .from("users")
+          .select("id, first_name, last_name, email")
+          .eq("role", "member"),
+      ]);
+
+      if (membershipsRes.error) throw membershipsRes.error;
+      if (membersRes.error) throw membersRes.error;
+      if (usersRes.error) throw usersRes.error;
+      if (!isMountedRef.current) return;
+
+      const memberships = (membershipsRes.data || []) as MembershipRow[];
+      const activeMembershipByMemberId = new Map<string, MembershipRow>();
+
+      const sortedActive = memberships
+        .filter(isMembershipActive)
+        .sort(
+          (a, b) =>
+            new Date(b.created_at || 0).getTime() -
+            new Date(a.created_at || 0).getTime(),
+        );
+
+      for (const membership of sortedActive) {
+        if (!activeMembershipByMemberId.has(membership.member_id)) {
+          activeMembershipByMemberId.set(membership.member_id, membership);
+        }
+      }
+
+      const users = (usersRes.data || []) as {
+        id: string;
+        first_name: string | null;
+        last_name: string | null;
+        email: string | null;
+      }[];
+      const userById = new Map(users.map((u) => [u.id, u]));
+
+      const memberRows = (membersRes.data || []) as {
+        id: string;
+        qr_token: string | null;
+      }[];
+      const nextCache = new Map<string, CachedActiveMember>();
+
+      for (const memberRow of memberRows) {
+        if (!memberRow.qr_token) continue;
+        const membership = activeMembershipByMemberId.get(memberRow.id);
+        if (!membership) continue;
+
+        const user = userById.get(memberRow.id);
+        const planRaw = membership.membership_plans;
+        const planName = Array.isArray(planRaw)
+          ? planRaw[0]?.name
+          : planRaw?.name;
+
+        nextCache.set(memberRow.qr_token, {
+          qrToken: memberRow.qr_token,
+          id: memberRow.id,
+          name:
+            [user?.first_name, user?.last_name].filter(Boolean).join(" ") ||
+            "Active Member",
+          email: user?.email || null,
+          membershipLabel: "Active",
+          membershipStart: membership.start_date || null,
+          membershipEnd: membership.end_date || null,
+          planName: planName || null,
+          checkedInAt: null,
+          checkedOutAt: null,
+        });
+      }
+
+      activeMembersRef.current = nextCache;
+    } catch (error) {
+      console.warn("Failed to preload active member QR cache:", error);
+    }
+  }, []);
 
   // Animated scan line
   useEffect(() => {
@@ -183,12 +334,7 @@ export default function AdminScanQRScreen() {
         check_out: string;
       } | null;
 
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      const isActive = (m: any) =>
-        m.status === "active" &&
-        (!m.start_date || new Date(m.start_date) <= today) &&
-        (!m.end_date || new Date(m.end_date) >= today);
+      const isActive = (m: any) => isMembershipActive(m);
 
       const sorted = [...memberships].sort(
         (a, b) =>
@@ -259,6 +405,99 @@ export default function AdminScanQRScreen() {
     await lookupMember(data);
   };
 
+  const syncCheckInInBackground = async (
+    rawQrValue: string,
+    baseToken: string,
+  ) => {
+    try {
+      const { getSupabaseClient } = await import("@/lib/supabase");
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase.rpc("scan_member_checkin", {
+        qr_value: rawQrValue,
+      } as any);
+
+      if (!isMountedRef.current || lastScannedRef.current !== rawQrValue) {
+        return;
+      }
+
+      if (error) {
+        playSound("warning");
+        setActionFeedback({
+          type: "error",
+          message: error.message || "Check-in sync failed.",
+        });
+        return;
+      }
+
+      const row = (Array.isArray(data) ? data[0] : data) as {
+        success?: boolean;
+        message?: string;
+        attendance_id?: string;
+      } | null;
+
+      if (!row?.success) {
+        const rejectionMessage = row?.message || "Check-in was rejected.";
+        playSound("warning");
+        if (/expired/i.test(rejectionMessage)) {
+          setQrExpired(true);
+        }
+        if (/invalid qr|no active membership/i.test(rejectionMessage)) {
+          activeMembersRef.current.delete(baseToken);
+        }
+        setActionFeedback({
+          type: "error",
+          message: rejectionMessage,
+        });
+        return;
+      }
+
+      setActionFeedback({
+        type: "success",
+        message: row.message || "Member checked in successfully.",
+      });
+
+      if (row.attendance_id) {
+        const { data: attendanceData, error: attendanceError } = await supabase
+          .from("attendance")
+          .select("check_in")
+          .eq("id", row.attendance_id)
+          .maybeSingle();
+
+        if (
+          !attendanceError &&
+          isMountedRef.current &&
+          lastScannedRef.current === rawQrValue
+        ) {
+          const attendance = attendanceData as {
+            check_in: string | null;
+          } | null;
+          if (attendance?.check_in) {
+            setScannedMember((member) =>
+              member
+                ? {
+                    ...member,
+                    checkedInAt: attendance.check_in,
+                    checkedOutAt: null,
+                  }
+                : member,
+            );
+          }
+        }
+      }
+    } catch (error) {
+      console.error("Background check-in sync failed:", error);
+      if (!isMountedRef.current || lastScannedRef.current !== rawQrValue) {
+        return;
+      }
+      playSound("warning");
+      setActionFeedback({
+        type: "error",
+        message:
+          error instanceof Error ? error.message : "Check-in sync failed.",
+      });
+    }
+  };
+
   const handleBarcodeScanned = ({ data }: { data: string }) => {
     if (data === lastScannedRef.current) return;
     const base = data.split(":")[0];
@@ -266,6 +505,39 @@ export default function AdminScanQRScreen() {
     if (ig && ig.token === base && Date.now() < ig.until) return;
     ignoreRef.current = null;
     lastScannedRef.current = data;
+
+    const cachedMember = activeMembersRef.current.get(base);
+    if (cachedMember) {
+      loadedTokenRef.current = base;
+      setQrToken(data);
+      setQrExpired(false);
+      setLookupError(null);
+      setMemberLookupLoading(false);
+      setLastAction("checkin");
+      setScannedMember({
+        id: cachedMember.id,
+        name: cachedMember.name,
+        email: cachedMember.email,
+        membershipLabel: cachedMember.membershipLabel,
+        membershipStart: cachedMember.membershipStart,
+        membershipEnd: cachedMember.membershipEnd,
+        planName: cachedMember.planName,
+        checkedInAt: new Date().toISOString(),
+        checkedOutAt: null,
+      });
+      setActionFeedback({
+        type: "success",
+        message: `Door unlocked for ${cachedMember.name}. Syncing check-in...`,
+      });
+      playSound("scanOut");
+      void unlockDoorLocally({
+        source: "admin_qr",
+        memberName: cachedMember.name,
+      });
+      void syncCheckInInBackground(data, base);
+      return;
+    }
+
     playSound("tap");
     processScan(data);
   };
@@ -321,6 +593,11 @@ export default function AdminScanQRScreen() {
           });
         } else {
           playSound("scanIn");
+          void unlockDoorLocally({
+            source: "admin_qr",
+            memberName: scannedMember?.name,
+          });
+          void loadActiveMemberCache();
           setActionFeedback({
             type: "success",
             message: row.message || "Member checked in successfully.",
@@ -461,6 +738,15 @@ export default function AdminScanQRScreen() {
     }, 0);
     return () => clearTimeout(timeout);
   }, []);
+
+  useEffect(() => {
+    if (loading) return;
+    void loadActiveMemberCache();
+    const interval = setInterval(() => {
+      void loadActiveMemberCache();
+    }, CACHE_REFRESH_MS);
+    return () => clearInterval(interval);
+  }, [loading, loadActiveMemberCache]);
 
   if (loading) {
     return (
