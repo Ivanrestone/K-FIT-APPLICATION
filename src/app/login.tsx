@@ -1,8 +1,7 @@
 import {
   formatClerkError,
-  getCurrentUser,
   getOAuthErrorFromUrl,
-  syncClerkProfile,
+  redirectByRole as routeByRole,
   type ClerkUserLike,
 } from '@/lib/auth';
 import { useAuth, useSSO, useUser } from '@clerk/expo';
@@ -62,24 +61,7 @@ export default function LoginScreen() {
       if (redirectingRef.current) return;
       redirectingRef.current = true;
       try {
-        const syncedProfile = await syncClerkProfile(userOverride ?? clerkUser);
-        const user = await getCurrentUser();
-        const requestedRole =
-          syncedProfile?.role || user?.user_metadata?.role || 'member';
-        const role =
-          requestedRole === 'admin'
-            ? 'admin'
-            : requestedRole === 'coach'
-              ? 'coach'
-              : 'member';
-        const destination =
-          role === 'admin'
-            ? '/admin/dashboard'
-            : role === 'coach'
-              ? '/coach/dashboard'
-              : '/member/dashboard';
-
-        router.replace(destination);
+        await routeByRole(userOverride ?? clerkUser);
       } catch (error) {
         redirectingRef.current = false;
         throw error;

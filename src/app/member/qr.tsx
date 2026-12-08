@@ -111,15 +111,20 @@ export default function MemberQRScreen() {
   }, []);
 
   const checkAuth = useCallback(async () => {
-    const { getCurrentUser } = await import("@/lib/auth");
+    const { getCurrentUser, normalizeRole, redirectByRole } =
+      await import("@/lib/auth");
     const currentUser = await getCurrentUser();
     if (!currentUser) {
       router.replace("/login");
     } else {
-      const role = currentUser?.user_metadata?.role || "member";
-      if (role !== "member" && role !== "coach") {
-        if (role === "admin") router.replace("/admin/dashboard");
-        else router.replace("/login");
+      const role = normalizeRole(currentUser?.user_metadata?.role) ?? "member";
+      if (role === "admin" || role === "coach") {
+        setLoading(false);
+        await redirectByRole();
+        return;
+      }
+      if (role !== "member") {
+        router.replace("/login");
       } else {
         const { getMembershipAccess } = await import("@/lib/membership");
         const access = await getMembershipAccess(currentUser.id);

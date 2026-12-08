@@ -34,11 +34,40 @@ export interface ClerkUserLike {
   publicMetadata?: Record<string, unknown>;
 }
 
+export type AppRole = "admin" | "coach" | "member";
+
 export interface SupabaseUserProfile {
   id: string;
-  role: string;
+  role: AppRole;
   first_name: string | null;
   last_name: string | null;
+}
+
+export function normalizeRole(value: unknown): AppRole | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (
+    normalized === "admin" ||
+    normalized === "coach" ||
+    normalized === "member"
+  ) {
+    return normalized;
+  }
+  return null;
+}
+
+export function extractClerkMetadataRole(
+  clerkUser: ClerkUserLike | null | undefined,
+): AppRole | null {
+  return normalizeRole(clerkUser?.publicMetadata?.role);
+}
+
+export function getRoleDashboardPath(
+  role: AppRole,
+): "/admin/dashboard" | "/coach/dashboard" | "/member/dashboard" {
+  if (role === "admin") return "/admin/dashboard";
+  if (role === "coach") return "/coach/dashboard";
+  return "/member/dashboard";
 }
 
 let activeClerkInstance: any = null;
@@ -140,19 +169,55 @@ export function getOAuthErrorFromUrl(url: string): string | null {
 }
 
 /**
+ * Reloads the active Clerk user so fresh `publicMetadata` changes are picked up.
+ */
+export async function reloadClerkUser(): Promise<ClerkUserLike | null> {
+  try {
+    const clerk = await resolveClerk();
+    const user = clerk?.user;
+    if (!user) return null;
+    if (typeof user.reload === "function") {
+      await user.reload();
+    }
+    return clerk?.user ?? user;
+  } catch (error) {
+    console.warn("reloadClerkUser failed:", error);
+    return null;
+  }
+}
+
+/**
  * Looks up or upserts the Clerk-authenticated user's profile in Supabase `public.users`
  * by email so all role checks and database queries resolve to their Supabase UUID and role.
+ * Clerk `publicMetadata.role` ('admin' | 'coach') is authoritative and forces `approved = true`.
  */
 export async function syncClerkProfile(
   clerkUserOverride?: ClerkUserLike | null,
 ): Promise<SupabaseUserProfile | null> {
   try {
-    const clerk = clerkUserOverride ? null : await resolveClerk();
-    const clerkUser: ClerkUserLike | null = clerkUserOverride ?? clerk?.user ?? null;
+    const needsClerkResolve =
+      !clerkUserOverride ||
+      !clerkUserOverride.id ||
+      clerkUserOverride.publicMetadata === undefined;
+    const clerk = needsClerkResolve ? await resolveClerk() : null;
+    const liveUser: ClerkUserLike | null = clerk?.user ?? null;
+    const clerkUser: ClerkUserLike | null = clerkUserOverride
+      ? {
+          ...liveUser,
+          ...clerkUserOverride,
+          publicMetadata:
+            clerkUserOverride.publicMetadata ?? liveUser?.publicMetadata,
+        }
+      : liveUser;
     if (!clerkUser) return null;
 
     const email = extractClerkEmail(clerkUser);
     if (!email) return null;
+
+    const metadataRole = extractClerkMetadataRole(clerkUser);
+    const isPrivilegedMetadataRole =
+      metadataRole === "admin" || metadataRole === "coach";
+    const initialRole: AppRole = metadataRole ?? "member";
 
     let first = clerkUser.firstName?.trim() || "";
     let last = clerkUser.lastName?.trim() || "";
@@ -175,27 +240,32 @@ export async function syncClerkProfile(
       id: string;
       email: string | null;
       role: string | null;
+      approved?: boolean | null;
       first_name: string | null;
       last_name: string | null;
     };
 
     let { data: row } = (await admin
       .from("users")
-      .select("id, email, role, first_name, last_name")
+      .select("id, email, role, approved, first_name, last_name")
       .ilike("email", email)
       .limit(1)
       .maybeSingle()) as { data: UsersRow | null };
 
     if (!row) {
+      const nowIso = new Date().toISOString();
       const { data: insertedRow, error: insertError } = (await admin
         .from("users")
         .insert({
           email,
-          role: "member",
+          role: initialRole,
           first_name: first || null,
           last_name: last || null,
+          ...(isPrivilegedMetadataRole
+            ? { approved: true, approved_at: nowIso }
+            : {}),
         } as any)
-        .select("id, email, role, first_name, last_name")
+        .select("id, email, role, approved, first_name, last_name")
         .maybeSingle()) as { data: UsersRow | null; error: any };
 
       if (!insertError && insertedRow) {
@@ -209,18 +279,33 @@ export async function syncClerkProfile(
             user_metadata: {
               first_name: first || undefined,
               last_name: last || undefined,
-              role: "member",
+              role: initialRole,
             },
           })
           .catch(() => null);
 
         const { data: createdRow } = (await admin
           .from("users")
-          .select("id, email, role, first_name, last_name")
+          .select("id, email, role, approved, first_name, last_name")
           .ilike("email", email)
           .limit(1)
           .maybeSingle()) as { data: UsersRow | null };
         row = createdRow;
+
+        if (
+          row &&
+          isPrivilegedMetadataRole &&
+          (normalizeRole(row.role) !== metadataRole || row.approved !== true)
+        ) {
+          await (admin.from("users") as any)
+            .update({
+              role: metadataRole,
+              approved: true,
+              approved_at: nowIso,
+            })
+            .eq("id", row.id);
+          row = { ...row, role: metadataRole, approved: true };
+        }
       } else if (insertError) {
         console.error(
           "syncClerkProfile: failed to create users row:",
@@ -229,17 +314,45 @@ export async function syncClerkProfile(
         return null;
       }
     } else {
-      const updates: { first_name?: string; last_name?: string } = {};
+      const updates: Record<string, unknown> = {};
       if (!row.first_name && first) updates.first_name = first;
       if (!row.last_name && last) updates.last_name = last;
+      if (isPrivilegedMetadataRole) {
+        if (normalizeRole(row.role) !== metadataRole) {
+          updates.role = metadataRole;
+        }
+        if (row.approved !== true) {
+          updates.approved = true;
+          updates.approved_at = new Date().toISOString();
+        }
+      }
       if (Object.keys(updates).length > 0) {
-        await (admin.from("users") as any).update(updates).eq("id", row.id);
+        const { error: updateError } = await (admin.from("users") as any)
+          .update(updates)
+          .eq("id", row.id);
+        if (updateError) {
+          console.warn(
+            "syncClerkProfile: failed to update users row:",
+            updateError,
+          );
+        } else {
+          row = {
+            ...row,
+            ...(updates.role ? { role: updates.role as string } : {}),
+            ...(updates.approved !== undefined
+              ? { approved: updates.approved as boolean }
+              : {}),
+          };
+        }
       }
     }
 
     if (!row) return null;
 
-    const role = row.role || "member";
+    const role: AppRole = isPrivilegedMetadataRole
+      ? metadataRole
+      : normalizeRole(row.role) ?? metadataRole ?? "member";
+
     if (role !== "admin" && role !== "coach") {
       const { data: memberRow } = await admin
         .from("members")
@@ -330,6 +443,10 @@ export async function getCurrentUser() {
   const email = extractClerkEmail(clerkUser);
   if (!email) return null;
 
+  const metadataRole = extractClerkMetadataRole(clerkUser);
+  const isPrivilegedMetadataRole =
+    metadataRole === "admin" || metadataRole === "coach";
+
   const { getSupabaseClient, getServiceRoleClient } = await import("./supabase");
   const hasServiceRoleKey = Boolean(
     process.env.EXPO_PUBLIC_SUPABASE_SERVICE_ROLE_KEY,
@@ -340,35 +457,66 @@ export async function getCurrentUser() {
 
   const { data: userData } = (await client
     .from("users")
-    .select("id, role, first_name, last_name")
+    .select("id, role, approved, first_name, last_name")
     .ilike("email", email)
     .limit(1)
     .maybeSingle()) as {
     data: {
       id: string;
       role?: string;
+      approved?: boolean;
       first_name?: string;
       last_name?: string;
     } | null;
   };
 
-  const resolvedProfile = userData ?? (await syncClerkProfile(clerkUser));
-  const metadataRole =
-    typeof clerkUser.publicMetadata?.role === "string"
-      ? clerkUser.publicMetadata.role
-      : undefined;
+  const needsRoleSync =
+    !userData ||
+    (isPrivilegedMetadataRole &&
+      (normalizeRole(userData.role) !== metadataRole ||
+        userData.approved !== true));
+
+  const resolvedProfile = needsRoleSync
+    ? await syncClerkProfile(clerkUser)
+    : userData;
+
+  const authoritativeRole: AppRole = isPrivilegedMetadataRole
+    ? metadataRole
+    : normalizeRole(resolvedProfile?.role) ?? metadataRole ?? "member";
 
   return {
-    id: resolvedProfile?.id || clerkUser.id || "",
+    id: resolvedProfile?.id || userData?.id || clerkUser.id || "",
     clerk_id: clerkUser.id,
     email,
     user_metadata: {
-      role: resolvedProfile?.role || metadataRole || "member",
+      role: authoritativeRole,
       first_name:
         resolvedProfile?.first_name || clerkUser.firstName || undefined,
       last_name: resolvedProfile?.last_name || clerkUser.lastName || undefined,
     },
   };
+}
+
+export async function redirectByRole(
+  userOverride?: ClerkUserLike | null,
+): Promise<AppRole | null> {
+  const syncedProfile = await syncClerkProfile(userOverride);
+  const user = await getCurrentUser();
+  if (!syncedProfile && !user) {
+    router.replace("/login");
+    return null;
+  }
+
+  const metadataRole = extractClerkMetadataRole(userOverride);
+  const resolvedRole: AppRole =
+    metadataRole === "admin" || metadataRole === "coach"
+      ? metadataRole
+      : normalizeRole(user?.user_metadata?.role) ??
+        normalizeRole(syncedProfile?.role) ??
+        "member";
+
+  router.replace(getRoleDashboardPath(resolvedRole));
+  return resolvedRole;
 }
 
 export async function getSession() {
@@ -386,14 +534,10 @@ export async function requireRole(
     return null;
   }
 
-  const role = user.user_metadata?.role || "member";
+  const role = normalizeRole(user.user_metadata?.role) ?? "member";
 
   if (role !== expected) {
-    if (role === "admin") router.replace("/admin/dashboard");
-    else if (role === "coach") router.replace("/coach/dashboard");
-    else if (role === "member") router.replace("/member/dashboard");
-    else router.replace("/login");
-
+    router.replace(getRoleDashboardPath(role));
     return null;
   }
 

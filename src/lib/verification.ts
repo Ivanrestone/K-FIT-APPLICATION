@@ -12,10 +12,16 @@ export type ApprovalStatus = 'approved' | 'pending';
  */
 export async function getApprovalStatus(user: any): Promise<ApprovalStatus> {
   try {
-    if (!user?.id) return 'pending';
+    if (!user) return 'pending';
 
-    const role = user?.user_metadata?.role || 'member';
+    const { normalizeRole } = await import('./auth');
+    const role =
+      normalizeRole(user?.publicMetadata?.role) ??
+      normalizeRole(user?.user_metadata?.role) ??
+      'member';
     if (role === 'admin' || role === 'coach') return 'approved';
+
+    if (!user.id) return 'pending';
 
     const { getSupabaseClient } = await import('./supabase');
     const supabase = getSupabaseClient();

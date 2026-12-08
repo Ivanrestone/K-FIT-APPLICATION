@@ -29,11 +29,26 @@ export default function MemberLayout() {
   const checkApproval = useCallback(async () => {
     setRefreshing(true);
     try {
-      const { getCurrentUser } = await import("@/lib/auth");
+      const {
+        getCurrentUser,
+        normalizeRole,
+        redirectByRole,
+        reloadClerkUser,
+        syncClerkProfile,
+      } = await import("@/lib/auth");
+      const reloadedUser = await reloadClerkUser();
+      await syncClerkProfile(reloadedUser);
       const currentUser = await getCurrentUser();
 
       if (!currentUser) {
         router.replace("/login");
+        return;
+      }
+
+      const role = normalizeRole(currentUser.user_metadata?.role) ?? "member";
+      if (role === "admin" || role === "coach") {
+        setApproval("approved");
+        await redirectByRole(reloadedUser);
         return;
       }
 
