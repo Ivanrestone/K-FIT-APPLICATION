@@ -1,8 +1,9 @@
+import { useSignUp } from '@clerk/expo/legacy';
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useRef, useState } from 'react';
 import { useSoundEffects } from '@/components/shared/SoundEffectsProvider';
-import { signup } from '@/lib/auth';
+import { formatClerkError, syncClerkProfile } from '@/lib/auth';
 import type { TextInputInstance } from 'react-native';
 import {
   ActivityIndicator,
@@ -49,11 +50,14 @@ function getPasswordStrength(password: string): PasswordStrength {
 
 export default function SignupScreen() {
   const playSound = useSoundEffects();
+  const { isLoaded: isSignUpLoaded, signUp, setActive } = useSignUp();
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [verificationCode, setVerificationCode] = useState('');
+  const [pendingVerification, setPendingVerification] = useState(false);
   const [focusedInput, setFocusedInput] = useState<SignupField | null>(null);
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
@@ -123,44 +127,124 @@ export default function SignupScreen() {
       return;
     }
 
+    if (!isSignUpLoaded || !signUp) {
+      setFeedback({
+        type: 'error',
+        message: 'Sign up is still loading. Please try again.',
+      });
+      playSound('warning');
+      return;
+    }
+
     setErrors({});
     setFeedback(null);
     setLoading(true);
     try {
-      const result = await signup({
-        email: normalizedEmail,
+      const result = await signUp.create({
+        emailAddress: normalizedEmail,
         password,
-        data: {
-          first_name: normalizedFirstName,
-          last_name: normalizedLastName,
-        },
+        firstName: normalizedFirstName,
+        lastName: normalizedLastName,
       });
 
-      if (!result.success) {
-        setFeedback({
-          type: 'error',
-          message: result.error || 'Unable to create your account. Please try again.',
+      if (result.status === 'complete' && result.createdSessionId) {
+        await setActive({ session: result.createdSessionId });
+        const profile = await syncClerkProfile({
+          email: normalizedEmail,
+          firstName: normalizedFirstName,
+          lastName: normalizedLastName,
         });
-        playSound('warning');
+        playSound('success');
+        setFeedback({
+          type: 'success',
+          message: 'Your account is ready. Redirecting to K-FIT...',
+        });
+        const role = profile?.role || 'member';
+        const destination =
+          role === 'admin'
+            ? '/admin/dashboard'
+            : role === 'coach'
+              ? '/coach/dashboard'
+              : '/member/dashboard';
+        router.replace(destination);
         return;
       }
 
+      await signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
+      setPendingVerification(true);
       playSound('success');
       setFeedback({
         type: 'success',
-        message: result.data?.session
-          ? 'Your account is ready. Continue to sign in to access K-FIT.'
-          : 'Account created. Check your email for a confirmation link before signing in.',
+        message: `We sent a 6-digit verification code to ${normalizedEmail}. Enter it below to finish creating your account.`,
       });
     } catch (error) {
       setFeedback({
         type: 'error',
-        message:
-          error instanceof Error
-            ? error.message
-            : 'Unable to create your account. Please try again.',
+        message: formatClerkError(
+          error,
+          'Unable to create your account. Please try again.',
+        ),
       });
       playSound('warning');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyCode = async () => {
+    if (loading || !isSignUpLoaded || !signUp) return;
+
+    const code = verificationCode.trim();
+    if (!code) {
+      setFeedback({
+        type: 'error',
+        message: 'Enter the verification code from your email.',
+      });
+      playSound('warning');
+      return;
+    }
+
+    setFeedback(null);
+    setLoading(true);
+    try {
+      const completeSignUp = await signUp.attemptEmailAddressVerification({
+        code,
+      });
+
+      if (completeSignUp.status === 'complete' && completeSignUp.createdSessionId) {
+        await setActive({ session: completeSignUp.createdSessionId });
+        const normalizedEmail = email.trim().toLowerCase();
+        const profile = await syncClerkProfile({
+          email: normalizedEmail,
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+        });
+        playSound('success');
+        setFeedback({
+          type: 'success',
+          message: 'Email verified! Redirecting to K-FIT...',
+        });
+        const role = profile?.role || 'member';
+        const destination =
+          role === 'admin'
+            ? '/admin/dashboard'
+            : role === 'coach'
+              ? '/coach/dashboard'
+              : '/member/dashboard';
+        router.replace(destination);
+      } else {
+        playSound('warning');
+        setFeedback({
+          type: 'error',
+          message: 'Verification incomplete. Please check the code and try again.',
+        });
+      }
+    } catch (error) {
+      playSound('warning');
+      setFeedback({
+        type: 'error',
+        message: formatClerkError(error, 'Invalid or expired verification code.'),
+      });
     } finally {
       setLoading(false);
     }
@@ -460,12 +544,35 @@ export default function SignupScreen() {
               </View>
             ) : null}
 
+            {pendingVerification ? (
+              <View style={styles.fieldGroup}>
+                <Text style={styles.fieldLabel}>Verification code</Text>
+                <View style={styles.inputWrapper}>
+                  <Ionicons name="shield-checkmark-outline" size={18} color="#8793A2" />
+                  <TextInput
+                    style={styles.input}
+                    placeholder="Enter 6-digit code"
+                    placeholderTextColor="#777F8D"
+                    accessibilityLabel="Verification code"
+                    keyboardType="number-pad"
+                    returnKeyType="done"
+                    value={verificationCode}
+                    editable={!loading && !registrationComplete}
+                    onChangeText={setVerificationCode}
+                    onSubmitEditing={() => void handleVerifyCode()}
+                  />
+                </View>
+              </View>
+            ) : null}
+
             <TouchableOpacity
               style={[
                 styles.submitButton,
                 (loading || registrationComplete) && styles.disabledButton,
               ]}
-              onPress={() => void handleSignup()}
+              onPress={() =>
+                void (pendingVerification ? handleVerifyCode() : handleSignup())
+              }
               disabled={loading || registrationComplete}
               accessibilityRole="button"
               accessibilityState={{ disabled: loading || registrationComplete }}
@@ -475,7 +582,11 @@ export default function SignupScreen() {
                 <ActivityIndicator color="#101318" />
               ) : (
                 <Text style={styles.submitButtonText}>
-                  {registrationComplete ? 'Account created' : 'Create account'}
+                  {registrationComplete
+                    ? 'Account created'
+                    : pendingVerification
+                      ? 'Verify email'
+                      : 'Create account'}
                 </Text>
               )}
             </TouchableOpacity>

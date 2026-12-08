@@ -1,11 +1,34 @@
 import { router } from "expo-router";
 import { useEffect, useState } from "react";
-import { Animated, Easing, StyleSheet, Text } from "react-native";
+import { Animated, Easing, Platform, StyleSheet, Text } from "react-native";
 
 export default function HomeScreen() {
   const [introProgress] = useState(() => new Animated.Value(0));
 
   useEffect(() => {
+    let cancelled = false;
+
+    if (Platform.OS === "web" && typeof window !== "undefined") {
+      const { search, hash } = window.location;
+      const combined = `${search}${hash}`;
+      if (
+        combined.includes("access_token=") ||
+        combined.includes("code=") ||
+        combined.includes("error=")
+      ) {
+        void (async () => {
+          const { getSession } = await import("@/lib/auth");
+          await getSession();
+          if (!cancelled) {
+            router.replace(`/login${search}${hash}` as any);
+          }
+        })();
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+
     const animation = Animated.timing(introProgress, {
       toValue: 1,
       duration: 950,
@@ -19,6 +42,7 @@ export default function HomeScreen() {
     }, 2500);
 
     return () => {
+      cancelled = true;
       animation.stop();
       clearTimeout(timeout);
     };

@@ -1,4 +1,6 @@
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { createClient } from '@supabase/supabase-js';
+import { Platform } from 'react-native';
 
 let supabaseClient: ReturnType<typeof createClient> | null = null;
 let serviceRoleClient: ReturnType<typeof createClient> | null = null;
@@ -10,13 +12,23 @@ export function getSupabaseClient() {
 
   if (!supabaseClient) {
     const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
-    const supabaseAnonKey = process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY;
+    const supabaseAnonKey =
+      process.env.EXPO_PUBLIC_SUPABASE_ANON_KEY ||
+      process.env.EXPO_PUBLIC_SUPABASE_KEY;
 
     if (!supabaseUrl || !supabaseAnonKey) {
       throw new Error('Missing Supabase environment variables');
     }
 
-    supabaseClient = createClient(supabaseUrl, supabaseAnonKey);
+    const isWeb = Platform.OS === 'web';
+    supabaseClient = createClient(supabaseUrl, supabaseAnonKey, {
+      auth: {
+        ...(isWeb ? {} : { storage: AsyncStorage }),
+        autoRefreshToken: true,
+        persistSession: true,
+        detectSessionInUrl: isWeb,
+      },
+    });
   }
 
   return supabaseClient;

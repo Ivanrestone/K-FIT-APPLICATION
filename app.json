@@ -49,7 +49,9 @@
             "usesCleartextTraffic": true
           }
         }
-      ]
+      ],
+      "@clerk/expo",
+      "expo-secure-store"
     ],
     "experiments": {
       "typedRoutes": true,

@@ -1,6 +1,16 @@
-import { getCurrentUser, login, loginWithGoogle } from '@/lib/auth';
+import {
+  formatClerkError,
+  getCurrentUser,
+  getOAuthErrorFromUrl,
+  syncClerkProfile,
+  type ClerkUserLike,
+} from '@/lib/auth';
+import { useAuth, useSSO, useUser } from '@clerk/expo';
+import { useSignIn } from '@clerk/expo/legacy';
+import * as Linking from 'expo-linking';
 import { router } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import * as WebBrowser from 'expo-web-browser';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { TextInputInstance } from 'react-native';
 import { useSoundEffects } from '@/components/shared/SoundEffectsProvider';
 import {
@@ -16,14 +26,28 @@ import {
   View,
 } from 'react-native';
 
+if (typeof window !== 'undefined') {
+  WebBrowser.maybeCompleteAuthSession();
+}
+
 const LOGO = require('@/assets/images/logo.jpg');
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function LoginScreen() {
   const playSound = useSoundEffects();
+  const { isLoaded: isAuthLoaded, isSignedIn } = useAuth();
+  const { user: clerkUser } = useUser();
+  const { isLoaded: isSignInLoaded, signIn, setActive } = useSignIn();
+  const { startSSOFlow } = useSSO();
+
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [loginError, setLoginError] = useState('');
+  const [loginError, setLoginError] = useState(() => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      return getOAuthErrorFromUrl(window.location.href) || '';
+    }
+    return '';
+  });
   const [focusedField, setFocusedField] = useState<'email' | 'password' | null>(
     null,
   );
@@ -31,42 +55,55 @@ export default function LoginScreen() {
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const passwordInputRef = useRef<TextInputInstance>(null);
+  const redirectingRef = useRef(false);
 
-  const redirectByRole = async () => {
-    const { syncOAuthProfile } = await import('@/lib/auth');
-    await syncOAuthProfile();
-    const user = await getCurrentUser();
-    const requestedRole = user?.user_metadata?.role;
-    const role =
-      requestedRole === 'admin'
-        ? 'admin'
-        : requestedRole === 'coach'
-          ? 'coach'
-          : 'member';
-    const destination =
-      role === 'admin'
-        ? '/admin/dashboard'
-        : role === 'coach'
-          ? '/coach/dashboard'
-          : '/member/dashboard';
+  const redirectByRole = useCallback(
+    async (userOverride?: ClerkUserLike | null) => {
+      if (redirectingRef.current) return;
+      redirectingRef.current = true;
+      try {
+        const syncedProfile = await syncClerkProfile(userOverride ?? clerkUser);
+        const user = await getCurrentUser();
+        const requestedRole =
+          syncedProfile?.role || user?.user_metadata?.role || 'member';
+        const role =
+          requestedRole === 'admin'
+            ? 'admin'
+            : requestedRole === 'coach'
+              ? 'coach'
+              : 'member';
+        const destination =
+          role === 'admin'
+            ? '/admin/dashboard'
+            : role === 'coach'
+              ? '/coach/dashboard'
+              : '/member/dashboard';
 
-    router.replace(destination);
-  };
-
-  // Pick up an existing session (e.g. returning from Google OAuth redirect)
-  useEffect(() => {
-    const checkSession = async () => {
-      const { getSession } = await import('@/lib/auth');
-      const session = await getSession();
-      if (session) {
-        await redirectByRole();
+        router.replace(destination);
+      } catch (error) {
+        redirectingRef.current = false;
+        throw error;
       }
-    };
-    checkSession();
+    },
+    [clerkUser],
+  );
+
+  useEffect(() => {
+    if (Platform.OS === 'web' && typeof window !== 'undefined') {
+      if (getOAuthErrorFromUrl(window.location.href)) {
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    }
   }, []);
 
+  // Pick up an existing Clerk session (including returning from Google OAuth)
+  useEffect(() => {
+    if (!isAuthLoaded || !isSignedIn || !clerkUser) return;
+    void redirectByRole(clerkUser);
+  }, [clerkUser, isAuthLoaded, isSignedIn, redirectByRole]);
+
   const handleLogin = async () => {
-    const normalizedEmail = email.trim();
+    const normalizedEmail = email.trim().toLowerCase();
     if (!normalizedEmail) {
       setLoginError('Enter your email address.');
       return;
@@ -79,26 +116,38 @@ export default function LoginScreen() {
       setLoginError('Enter your password.');
       return;
     }
+    if (!isSignInLoaded || !signIn) {
+      setLoginError('Authentication is still loading. Please try again.');
+      return;
+    }
 
     setLoginError('');
     setLoading(true);
     try {
-      const result = await login({ email: normalizedEmail, password });
-      if (!result.success) {
-        playSound('warning');
-        setLoginError(result.error || 'Unable to sign in. Please try again.');
+      if (isSignedIn && clerkUser) {
+        playSound('success');
+        await redirectByRole(clerkUser);
         return;
       }
 
-      playSound('success');
-      await redirectByRole();
+      const attempt = await signIn.create({
+        identifier: normalizedEmail,
+        password,
+      });
+
+      if (attempt.status === 'complete' && attempt.createdSessionId) {
+        await setActive({ session: attempt.createdSessionId });
+        playSound('success');
+        await redirectByRole({ email: normalizedEmail });
+      } else {
+        playSound('warning');
+        setLoginError('Additional verification is required to complete sign-in.');
+      }
     } catch (error) {
       console.error('Login failed:', error);
       playSound('warning');
       setLoginError(
-        error instanceof Error
-          ? error.message
-          : 'Unable to sign in. Please try again.',
+        formatClerkError(error, 'Unable to sign in. Please try again.'),
       );
     } finally {
       setLoading(false);
@@ -109,21 +158,36 @@ export default function LoginScreen() {
     setGoogleLoading(true);
     setLoginError('');
     try {
-      const result = await loginWithGoogle();
-      // On web the browser redirects to Google; native continues here.
-      if (result.success) {
+      if (isSignedIn && clerkUser) {
+        playSound('success');
+        await redirectByRole(clerkUser);
+        return;
+      }
+
+      const { createdSessionId, setActive: setSsoActive, authSessionResult } =
+        await startSSOFlow({
+          strategy: 'oauth_google',
+          redirectUrl: Linking.createURL('login'),
+        });
+
+      if (createdSessionId && setSsoActive) {
+        await setSsoActive({ session: createdSessionId });
         playSound('success');
         await redirectByRole();
+      } else if (
+        authSessionResult?.type === 'cancel' ||
+        authSessionResult?.type === 'dismiss'
+      ) {
+        playSound('warning');
+        setLoginError('Google sign-in was cancelled.');
       } else {
         playSound('warning');
-        setLoginError(result.error || 'Google login failed.');
+        setLoginError('Google sign-in did not complete. Please try again.');
       }
     } catch (error) {
       console.error('Google login failed:', error);
       playSound('warning');
-      setLoginError(
-        error instanceof Error ? error.message : 'Google login failed.',
-      );
+      setLoginError(formatClerkError(error, 'Google login failed.'));
     } finally {
       setGoogleLoading(false);
     }
